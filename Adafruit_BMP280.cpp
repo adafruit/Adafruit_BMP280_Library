@@ -84,6 +84,10 @@ Adafruit_BMP280::~Adafruit_BMP280(void) {
  *  @return True if the init was successful, otherwise false.
  */
 bool Adafruit_BMP280::begin(uint8_t addr, uint8_t chipid) {
+  _sensorID = 0;
+  _calibrated = false;
+  _samplingValid = false;
+
   if (spi_dev == NULL) {
     // I2C mode
     if (i2c_dev)
@@ -97,20 +101,27 @@ bool Adafruit_BMP280::begin(uint8_t addr, uint8_t chipid) {
       return false;
   }
 
-  // check if sensor, i.e. the chip ID is correct
-  _sensorID = read8(BMP280_REGISTER_CHIPID);
-  if (_sensorID != chipid)
+  // Keep an unexpected chip ID available through sensorID() for diagnostics.
+  byte id;
+  if (!readBytes(BMP280_REGISTER_CHIPID, &id, 1))
+    return false;
+  _sensorID = id;
+  if (id != chipid || !readCoefficients())
     return false;
 
-  readCoefficients();
-  // write8(BMP280_REGISTER_CONTROL, 0x3F); /* needed? */
+  _calibrated = true;
   setSampling();
+  if (!_samplingValid) {
+    _calibrated = false;
+    return false;
+  }
   delay(100);
   return true;
 }
 
 /*!
- * Sets the sampling config for the device.
+ * Sets the sampling config for the device. A failed write invalidates
+ * readings until setSampling() or begin() succeeds.
  * @param mode
  *        The operating mode of the sensor.
  * @param tempSampling
@@ -127,8 +138,8 @@ void Adafruit_BMP280::setSampling(sensor_mode mode,
                                   sensor_sampling pressSampling,
                                   sensor_filter filter,
                                   standby_duration duration) {
-  if (!_sensorID)
-    return; // begin() not called yet
+  if (!_calibrated)
+    return;
   _measReg.mode = mode;
   _measReg.osrs_t = tempSampling;
   _measReg.osrs_p = pressSampling;
@@ -136,132 +147,77 @@ void Adafruit_BMP280::setSampling(sensor_mode mode,
   _configReg.filter = filter;
   _configReg.t_sb = duration;
 
-  write8(BMP280_REGISTER_CONFIG, _configReg.get());
-  write8(BMP280_REGISTER_CONTROL, _measReg.get());
+  _samplingValid = write8(BMP280_REGISTER_CONFIG, _configReg.get()) &&
+                   write8(BMP280_REGISTER_CONTROL, _measReg.get());
 }
 
-/**************************************************************************/
-/*!
-    @brief  Writes an 8 bit value over I2C/SPI
-*/
-/**************************************************************************/
-void Adafruit_BMP280::write8(byte reg, byte value) {
-  byte buffer[2];
-  buffer[1] = value;
-  if (i2c_dev) {
-    buffer[0] = reg;
-    i2c_dev->write(buffer, 2);
-  } else {
-    buffer[0] = reg & ~0x80;
-    spi_dev->write(buffer, 2);
-  }
+bool Adafruit_BMP280::write8(byte reg, byte value) {
+  byte buffer[] = {reg, value};
+  if (i2c_dev)
+    return i2c_dev->write(buffer, 2);
+  buffer[0] &= ~0x80;
+  return spi_dev && spi_dev->write(buffer, 2);
 }
 
-/*!
- *  @brief  Reads an 8 bit value over I2C/SPI
- *  @param  reg
- *          selected register
- *  @return value from selected register
- */
-uint8_t Adafruit_BMP280::read8(byte reg) {
-  uint8_t buffer[1];
-  if (i2c_dev) {
-    buffer[0] = uint8_t(reg);
-    i2c_dev->write_then_read(buffer, 1, buffer, 1);
-  } else {
-    buffer[0] = uint8_t(reg | 0x80);
-    spi_dev->write_then_read(buffer, 1, buffer, 1);
-  }
-  return buffer[0];
+bool Adafruit_BMP280::readBytes(byte reg, byte *buffer, size_t length) {
+  if (i2c_dev)
+    return i2c_dev->write_then_read(&reg, 1, buffer, length);
+  reg |= 0x80;
+  return spi_dev && spi_dev->write_then_read(&reg, 1, buffer, length);
 }
 
-/*!
- *  @brief  Reads a 16 bit value over I2C/SPI
- */
-uint16_t Adafruit_BMP280::read16(byte reg) {
-  uint8_t buffer[2];
-
-  if (i2c_dev) {
-    buffer[0] = uint8_t(reg);
-    i2c_dev->write_then_read(buffer, 1, buffer, 2);
-  } else {
-    buffer[0] = uint8_t(reg | 0x80);
-    spi_dev->write_then_read(buffer, 1, buffer, 2);
-  }
-  return uint16_t(buffer[0]) << 8 | uint16_t(buffer[1]);
+bool Adafruit_BMP280::readADC(byte reg, int32_t &value) {
+  byte buffer[3];
+  if (!_samplingValid || !readBytes(reg, buffer, sizeof(buffer)))
+    return false;
+  value =
+      (int32_t(buffer[0]) << 12) | (int32_t(buffer[1]) << 4) | (buffer[2] >> 4);
+  return true;
 }
 
-uint16_t Adafruit_BMP280::read16_LE(byte reg) {
-  uint16_t temp = read16(reg);
-  return (temp >> 8) | (temp << 8);
-}
-
-/*!
- *   @brief  Reads a signed 16 bit value over I2C/SPI
- */
-int16_t Adafruit_BMP280::readS16(byte reg) { return (int16_t)read16(reg); }
-
-int16_t Adafruit_BMP280::readS16_LE(byte reg) {
-  return (int16_t)read16_LE(reg);
-}
-
-/*!
- *  @brief  Reads a 24 bit value over I2C/SPI
- */
-uint32_t Adafruit_BMP280::read24(byte reg) {
-  uint8_t buffer[3];
-
-  if (i2c_dev) {
-    buffer[0] = uint8_t(reg);
-    i2c_dev->write_then_read(buffer, 1, buffer, 3);
-  } else {
-    buffer[0] = uint8_t(reg | 0x80);
-    spi_dev->write_then_read(buffer, 1, buffer, 3);
-  }
-  return uint32_t(buffer[0]) << 16 | uint32_t(buffer[1]) << 8 |
-         uint32_t(buffer[2]);
-}
-
-/*!
- *  @brief  Reads the factory-set coefficients
- */
-void Adafruit_BMP280::readCoefficients() {
-  _bmp280_calib.dig_T1 = read16_LE(BMP280_REGISTER_DIG_T1);
-  _bmp280_calib.dig_T2 = readS16_LE(BMP280_REGISTER_DIG_T2);
-  _bmp280_calib.dig_T3 = readS16_LE(BMP280_REGISTER_DIG_T3);
-
-  _bmp280_calib.dig_P1 = read16_LE(BMP280_REGISTER_DIG_P1);
-  _bmp280_calib.dig_P2 = readS16_LE(BMP280_REGISTER_DIG_P2);
-  _bmp280_calib.dig_P3 = readS16_LE(BMP280_REGISTER_DIG_P3);
-  _bmp280_calib.dig_P4 = readS16_LE(BMP280_REGISTER_DIG_P4);
-  _bmp280_calib.dig_P5 = readS16_LE(BMP280_REGISTER_DIG_P5);
-  _bmp280_calib.dig_P6 = readS16_LE(BMP280_REGISTER_DIG_P6);
-  _bmp280_calib.dig_P7 = readS16_LE(BMP280_REGISTER_DIG_P7);
-  _bmp280_calib.dig_P8 = readS16_LE(BMP280_REGISTER_DIG_P8);
-  _bmp280_calib.dig_P9 = readS16_LE(BMP280_REGISTER_DIG_P9);
+bool Adafruit_BMP280::readCoefficients() {
+  // The twelve little-endian calibration words are contiguous (0x88-0x9F).
+  byte buffer[24];
+  if (!readBytes(BMP280_REGISTER_DIG_T1, buffer, sizeof(buffer)))
+    return false;
+  auto coefficient = [&buffer](byte reg) -> uint16_t {
+    byte offset = reg - BMP280_REGISTER_DIG_T1;
+    return buffer[offset] | (uint16_t(buffer[offset + 1]) << 8);
+  };
+  _bmp280_calib.dig_T1 = coefficient(BMP280_REGISTER_DIG_T1);
+  _bmp280_calib.dig_T2 = coefficient(BMP280_REGISTER_DIG_T2);
+  _bmp280_calib.dig_T3 = coefficient(BMP280_REGISTER_DIG_T3);
+  _bmp280_calib.dig_P1 = coefficient(BMP280_REGISTER_DIG_P1);
+  _bmp280_calib.dig_P2 = coefficient(BMP280_REGISTER_DIG_P2);
+  _bmp280_calib.dig_P3 = coefficient(BMP280_REGISTER_DIG_P3);
+  _bmp280_calib.dig_P4 = coefficient(BMP280_REGISTER_DIG_P4);
+  _bmp280_calib.dig_P5 = coefficient(BMP280_REGISTER_DIG_P5);
+  _bmp280_calib.dig_P6 = coefficient(BMP280_REGISTER_DIG_P6);
+  _bmp280_calib.dig_P7 = coefficient(BMP280_REGISTER_DIG_P7);
+  _bmp280_calib.dig_P8 = coefficient(BMP280_REGISTER_DIG_P8);
+  _bmp280_calib.dig_P9 = coefficient(BMP280_REGISTER_DIG_P9);
+  return true;
 }
 
 /*!
  * Reads the temperature from the device.
- * @return The temperature in degrees celsius.
+ * @return The temperature in degrees Celsius, or NAN if unavailable.
  */
 float Adafruit_BMP280::readTemperature() {
-  int32_t var1, var2;
-  if (!_sensorID)
-    return NAN; // begin() not called yet
+  // A skipped channel returns 0x80000, also a possible ADC reading.
+  // Use the sampling settings to distinguish the two.
+  int32_t adc_T;
+  if (_measReg.osrs_t == SAMPLING_NONE ||
+      !readADC(BMP280_REGISTER_TEMPDATA, adc_T))
+    return NAN;
 
-  int32_t adc_T = read24(BMP280_REGISTER_TEMPDATA);
-  adc_T >>= 4;
-
-  var1 = ((((adc_T >> 3) - ((int32_t)_bmp280_calib.dig_T1 << 1))) *
-          ((int32_t)_bmp280_calib.dig_T2)) >>
-         11;
-
-  var2 = (((((adc_T >> 4) - ((int32_t)_bmp280_calib.dig_T1)) *
-            ((adc_T >> 4) - ((int32_t)_bmp280_calib.dig_T1))) >>
-           12) *
-          ((int32_t)_bmp280_calib.dig_T3)) >>
-         14;
+  // Promote before multiplying. Even a 16-bit delta can overflow a signed
+  // 32-bit intermediate when squared. Preserve the data sheet's rounding.
+  const int64_t delta = (adc_T >> 4) - _bmp280_calib.dig_T1;
+  int32_t var1 =
+      (((adc_T >> 3) - 2LL * _bmp280_calib.dig_T1) * _bmp280_calib.dig_T2) >>
+      11;
+  int32_t var2 = (((delta * delta) >> 12) * _bmp280_calib.dig_T3) >> 14;
 
   t_fine = var1 + var2;
 
@@ -271,37 +227,48 @@ float Adafruit_BMP280::readTemperature() {
 
 /*!
  * Reads the barometric pressure from the device.
- * @return Barometric pressure in Pa.
+ * @return Barometric pressure in Pa, or NAN if unavailable.
  */
 float Adafruit_BMP280::readPressure() {
   int64_t var1, var2, p;
-  if (!_sensorID)
-    return NAN; // begin() not called yet
+  if (_measReg.osrs_p == SAMPLING_NONE)
+    return NAN;
 
-  // Must be done first to get the t_fine variable set up
-  readTemperature();
+  // Pressure compensation requires a fresh t_fine from readTemperature().
+  float temperature = readTemperature();
+  int32_t adc_P;
+  if (isnan(temperature) || !readADC(BMP280_REGISTER_PRESSUREDATA, adc_P))
+    return NAN;
 
-  int32_t adc_P = read24(BMP280_REGISTER_PRESSUREDATA);
-  adc_P >>= 4;
+  // Several calibration terms may be negative. Multiplication by a power
+  // of two preserves the scale without left-shifting a negative value.
+  var1 = (int64_t)t_fine - 128000;
+  var2 = var1 * var1 * _bmp280_calib.dig_P6;
+  var2 += var1 * _bmp280_calib.dig_P5 * (1LL << 17);
+  var2 += _bmp280_calib.dig_P4 * (1LL << 35);
+  var1 = ((var1 * var1 * _bmp280_calib.dig_P3) >> 8) +
+         var1 * _bmp280_calib.dig_P2 * (1LL << 12);
 
-  var1 = ((int64_t)t_fine) - 128000;
-  var2 = var1 * var1 * (int64_t)_bmp280_calib.dig_P6;
-  var2 = var2 + ((var1 * (int64_t)_bmp280_calib.dig_P5) << 17);
-  var2 = var2 + (((int64_t)_bmp280_calib.dig_P4) << 35);
-  var1 = ((var1 * var1 * (int64_t)_bmp280_calib.dig_P3) >> 8) +
-         ((var1 * (int64_t)_bmp280_calib.dig_P2) << 12);
-  var1 =
-      (((((int64_t)1) << 47) + var1)) * ((int64_t)_bmp280_calib.dig_P1) >> 33;
+  // Guard the remaining products against corrupt calibration data.
+  var1 += 1LL << 47;
+  const uint16_t p1 = _bmp280_calib.dig_P1;
+  if (!p1 || var1 > INT64_MAX / p1 || var1 < INT64_MIN / p1)
+    return NAN;
+  var1 = (var1 * p1) >> 33;
 
-  if (var1 == 0) {
-    return 0; // avoid exception caused by division by zero
-  }
-  p = 1048576 - adc_P;
-  p = (((p << 31) - var2) * 3125) / var1;
-  var1 = (((int64_t)_bmp280_calib.dig_P9) * (p >> 13) * (p >> 13)) >> 25;
-  var2 = (((int64_t)_bmp280_calib.dig_P8) * p) >> 19;
+  p = (1048576 - adc_P) * (1LL << 31) - var2;
+  if (!var1 || p > INT64_MAX / 3125 || p < INT64_MIN / 3125)
+    return NAN;
+  p = (p * 3125) / var1;
 
-  p = ((p + var1 + var2) >> 8) + (((int64_t)_bmp280_calib.dig_P7) << 4);
+  // Leave 16 bits for dig_P9 when squaring the scaled pressure.
+  const int64_t scaled = p >> 13;
+  if (scaled < -(1LL << 24) || scaled > (1LL << 24))
+    return NAN;
+  var1 = (_bmp280_calib.dig_P9 * scaled * scaled) >> 25;
+  var2 = (_bmp280_calib.dig_P8 * p) >> 19;
+
+  p = ((p + var1 + var2) >> 8) + (int64_t)_bmp280_calib.dig_P7 * 16;
   return (float)p / 256;
 }
 
@@ -358,18 +325,19 @@ float Adafruit_BMP280::waterBoilingPoint(float pressure) {
     @return true if successful, otherwise false
  */
 bool Adafruit_BMP280::takeForcedMeasurement() {
-  // If we are in forced mode, the BME sensor goes back to sleep after each
-  // measurement and we need to set it to forced mode once at this point, so
-  // it will take the next measurement and then return to sleep again.
-  // In normal mode simply does new measurements periodically.
-  if (_measReg.mode == MODE_FORCED) {
-    // set to forced mode, i.e. "take next measurement"
-    write8(BMP280_REGISTER_CONTROL, _measReg.get());
-    // wait until measurement has been completed, otherwise we would read
-    // the values from the last measurement
-    while (read8(BMP280_REGISTER_STATUS) & 0x08)
-      delay(1);
-    return true;
+  if (!_samplingValid || _measReg.mode != MODE_FORCED ||
+      !write8(BMP280_REGISTER_CONTROL, _measReg.get()))
+    return false;
+
+  // Even with both channels at x16 the conversion takes under 100 ms
+  // (BMP280 data sheet, section 3.8). Also bound a stuck measuring bit.
+  for (uint8_t poll = 0; poll < 100; ++poll) {
+    delay(1);
+    byte status;
+    if (!readBytes(BMP280_REGISTER_STATUS, &status, 1))
+      return false;
+    if (!(status & 0x08))
+      return true;
   }
   return false;
 }
@@ -389,10 +357,11 @@ uint8_t Adafruit_BMP280::sensorID(void) { return _sensorID; };
 
 /*!
     @brief  Gets the most recent sensor event from the hardware status register.
-    @return Sensor status as a byte.
+    @return Sensor status as a byte, or 0xFF on a bus error.
  */
 uint8_t Adafruit_BMP280::getStatus(void) {
-  return read8(BMP280_REGISTER_STATUS);
+  byte status;
+  return readBytes(BMP280_REGISTER_STATUS, &status, 1) ? status : 0xFF;
 }
 
 /*!
@@ -437,7 +406,7 @@ void Adafruit_BMP280_Temp::getSensor(sensor_t *sensor) {
 /*!
     @brief  Gets the temperature as a standard sensor event
     @param  event Sensor event object that will be populated
-    @returns True
+    @returns True if the reading is available, false otherwise.
 */
 /**************************************************************************/
 bool Adafruit_BMP280_Temp::getEvent(sensors_event_t *event) {
@@ -449,7 +418,7 @@ bool Adafruit_BMP280_Temp::getEvent(sensors_event_t *event) {
   event->type = SENSOR_TYPE_AMBIENT_TEMPERATURE;
   event->timestamp = millis();
   event->temperature = _theBMP280->readTemperature();
-  return true;
+  return !isnan(event->temperature);
 }
 
 /**************************************************************************/
@@ -477,7 +446,7 @@ void Adafruit_BMP280_Pressure::getSensor(sensor_t *sensor) {
 /*!
     @brief  Gets the pressure as a standard sensor event
     @param  event Sensor event object that will be populated
-    @returns True
+    @returns True if the reading is available, false otherwise.
 */
 /**************************************************************************/
 bool Adafruit_BMP280_Pressure::getEvent(sensors_event_t *event) {
@@ -489,5 +458,5 @@ bool Adafruit_BMP280_Pressure::getEvent(sensors_event_t *event) {
   event->type = SENSOR_TYPE_PRESSURE;
   event->timestamp = millis();
   event->pressure = _theBMP280->readPressure() / 100; // convert Pa to hPa
-  return true;
+  return !isnan(event->pressure);
 }
