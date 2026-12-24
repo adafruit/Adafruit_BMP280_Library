@@ -244,19 +244,14 @@ private:
     unsigned int get() { return (osrs_t << 5) | (osrs_p << 2) | mode; }
   };
 
-  void readCoefficients(void);
-  uint8_t spixfer(uint8_t x);
-  void write8(byte reg, byte value);
-  uint8_t read8(byte reg);
-  uint16_t read16(byte reg);
-  uint32_t read24(byte reg);
-  int16_t readS16(byte reg);
-  uint16_t read16_LE(byte reg);
-  int16_t readS16_LE(byte reg);
+  bool readCoefficients(void);
+  bool write8(byte reg, byte value);
+  bool readBytes(byte reg, byte *buffer, size_t length);
+  bool readADC(byte reg, int32_t &value);
 
-  uint8_t _i2caddr;
-
-  int32_t _sensorID = 0;
+  uint8_t _sensorID = 0;
+  bool _calibrated = false;
+  bool _samplingValid = false;
   int32_t t_fine;
   // int8_t _cs, _mosi, _miso, _sck;
   bmp280_calib_data _bmp280_calib;
