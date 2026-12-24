@@ -204,7 +204,6 @@ bool Adafruit_BMP280::readCoefficients() {
  * @return The temperature in degrees Celsius, or NAN if unavailable.
  */
 float Adafruit_BMP280::readTemperature() {
-  int32_t var1, var2;
   // A skipped channel returns 0x80000, also a possible ADC reading.
   // Use the sampling settings to distinguish the two.
   int32_t adc_T;
@@ -212,15 +211,13 @@ float Adafruit_BMP280::readTemperature() {
       !readADC(BMP280_REGISTER_TEMPDATA, adc_T))
     return NAN;
 
-  var1 = ((((adc_T >> 3) - ((int32_t)_bmp280_calib.dig_T1 << 1))) *
-          ((int32_t)_bmp280_calib.dig_T2)) >>
-         11;
-
-  var2 = (((((adc_T >> 4) - ((int32_t)_bmp280_calib.dig_T1)) *
-            ((adc_T >> 4) - ((int32_t)_bmp280_calib.dig_T1))) >>
-           12) *
-          ((int32_t)_bmp280_calib.dig_T3)) >>
-         14;
+  // Promote before multiplying. Even a 16-bit delta can overflow a signed
+  // 32-bit intermediate when squared. Preserve the data sheet's rounding.
+  const int64_t delta = (adc_T >> 4) - _bmp280_calib.dig_T1;
+  int32_t var1 =
+      (((adc_T >> 3) - 2LL * _bmp280_calib.dig_T1) * _bmp280_calib.dig_T2) >>
+      11;
+  int32_t var2 = (((delta * delta) >> 12) * _bmp280_calib.dig_T3) >> 14;
 
   t_fine = var1 + var2;
 
@@ -243,24 +240,35 @@ float Adafruit_BMP280::readPressure() {
   if (isnan(temperature) || !readADC(BMP280_REGISTER_PRESSUREDATA, adc_P))
     return NAN;
 
-  var1 = ((int64_t)t_fine) - 128000;
-  var2 = var1 * var1 * (int64_t)_bmp280_calib.dig_P6;
-  var2 = var2 + ((var1 * (int64_t)_bmp280_calib.dig_P5) << 17);
-  var2 = var2 + (((int64_t)_bmp280_calib.dig_P4) << 35);
-  var1 = ((var1 * var1 * (int64_t)_bmp280_calib.dig_P3) >> 8) +
-         ((var1 * (int64_t)_bmp280_calib.dig_P2) << 12);
-  var1 =
-      (((((int64_t)1) << 47) + var1)) * ((int64_t)_bmp280_calib.dig_P1) >> 33;
+  // Several calibration terms may be negative. Multiplication by a power
+  // of two preserves the scale without left-shifting a negative value.
+  var1 = (int64_t)t_fine - 128000;
+  var2 = var1 * var1 * _bmp280_calib.dig_P6;
+  var2 += var1 * _bmp280_calib.dig_P5 * (1LL << 17);
+  var2 += _bmp280_calib.dig_P4 * (1LL << 35);
+  var1 = ((var1 * var1 * _bmp280_calib.dig_P3) >> 8) +
+         var1 * _bmp280_calib.dig_P2 * (1LL << 12);
 
-  if (var1 == 0) {
-    return 0; // avoid exception caused by division by zero
-  }
-  p = 1048576 - adc_P;
-  p = (((p << 31) - var2) * 3125) / var1;
-  var1 = (((int64_t)_bmp280_calib.dig_P9) * (p >> 13) * (p >> 13)) >> 25;
-  var2 = (((int64_t)_bmp280_calib.dig_P8) * p) >> 19;
+  // Guard the remaining products against corrupt calibration data.
+  var1 += 1LL << 47;
+  const uint16_t p1 = _bmp280_calib.dig_P1;
+  if (!p1 || var1 > INT64_MAX / p1 || var1 < INT64_MIN / p1)
+    return NAN;
+  var1 = (var1 * p1) >> 33;
 
-  p = ((p + var1 + var2) >> 8) + (((int64_t)_bmp280_calib.dig_P7) << 4);
+  p = (1048576 - adc_P) * (1LL << 31) - var2;
+  if (!var1 || p > INT64_MAX / 3125 || p < INT64_MIN / 3125)
+    return NAN;
+  p = (p * 3125) / var1;
+
+  // Leave 16 bits for dig_P9 when squaring the scaled pressure.
+  const int64_t scaled = p >> 13;
+  if (scaled < -(1LL << 24) || scaled > (1LL << 24))
+    return NAN;
+  var1 = (_bmp280_calib.dig_P9 * scaled * scaled) >> 25;
+  var2 = (_bmp280_calib.dig_P8 * p) >> 19;
+
+  p = ((p + var1 + var2) >> 8) + (int64_t)_bmp280_calib.dig_P7 * 16;
   return (float)p / 256;
 }
 
